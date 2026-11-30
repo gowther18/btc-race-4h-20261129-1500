@@ -28,7 +28,9 @@ Strategy, precisely:
     close, 12 bps below it, or after 5 bars held, whichever comes first.
     The sell is the clip's own quantity, or $102 worth at the latest
     close if the clip has fallen below that, so the sell always clears
-    the $100 minimum notional. Outside the session the bot never opens
+    the $100 minimum notional. A clip-buy fill with zero quantity never
+    arms a clip, so a phantom clip can never sell out of the core.
+    Outside the session the bot never opens
     a clip, so on the 24-hour dev window the churn is confined to the
     one session slice and the gate stays clear.
   * The clip reserve is $200, not $100: a losing clip round trip costs
@@ -132,9 +134,16 @@ class SessionScalper:
             if role == "core":
                 self.core_done = True
             elif role == "clip-buy":
-                self.clip_in = True
-                self.clip_qty = int(fill["qty"])
-                self.clip_hold = 0
+                filled_qty = int(fill.get("qty") or 0)
+                if filled_qty > 0:
+                    self.clip_in = True
+                    self.clip_qty = filled_qty
+                    self.clip_hold = 0
+                else:
+                    # Zero-quantity fill: no clip is actually held, so
+                    # do not arm a phantom clip that could later sell
+                    # out of the core position.
+                    self.clip_entry = None
             elif role == "clip-sell":
                 self.clip_in = False
                 self.clip_entry = None
@@ -202,6 +211,15 @@ class SessionScalper:
         if entry is None:
             self.clip_entry = close
             entry = close
+        if self.clip_qty <= 0:
+            # Defensive: never send a sell for a clip we do not hold.
+            # A zero-quantity fill must not turn into a $102 sale
+            # out of the core position.
+            self.clip_in = False
+            self.clip_entry = None
+            self.clip_qty = 0
+            self.clip_hold = 0
+            return []
         if (
             close * BPS >= entry * (BPS + TAKE_PROFIT_BPS)
             or close * BPS <= entry * (BPS - STOP_LOSS_BPS)
